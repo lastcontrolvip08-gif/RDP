@@ -1,89 +1,154 @@
-name: Simple Windows RDP + Brave
+name: Fast Win RDP
 
 on:
   workflow_dispatch:
 
+permissions:
+  contents: read
+
+concurrency:
+  group: fast-win-rdp
+  cancel-in-progress: true
+
 jobs:
-  simple-rdp-brave:
-    runs-on: windows-2022
+  rdp:
+    runs-on: windows-latest
     timeout-minutes: 360
 
     steps:
-      - name: Enable RDP & Audio (Essentials for Discord Stream)
-        shell: powershell
-        run: |
-          Write-Host "Enabling RDP + Audio..."
-
-          # RDP
-          Set-ItemProperty -Path 'HKLM:\System\CurrentControlSet\Control\Terminal Server' -Name 'fDenyTSConnections' -Value 0 -Force
-          Set-ItemProperty -Path 'HKLM:\System\CurrentControlSet\Control\Terminal Server\WinStations\RDP-Tcp' -Name 'UserAuthentication' -Value 1 -Force
-          Enable-NetFirewallRule -DisplayGroup 'Remote Desktop'
-          Restart-Service TermService -Force -ErrorAction SilentlyContinue
-
-          # Audio (ضروري عشان الصوت يمر في ديسكورد)
-          Set-Service -Name Audiosrv -StartupType Automatic -ErrorAction SilentlyContinue
-          Start-Service Audiosrv -ErrorAction SilentlyContinue
-          Set-Service -Name AudioEndpointBuilder -StartupType Automatic -ErrorAction SilentlyContinue
-          Start-Service AudioEndpointBuilder -ErrorAction SilentlyContinue
-
-          Write-Host "RDP + Audio Ready."
-
-      - name: Create RDP Admin User
-        shell: powershell
-        run: |
-          $password = "Zorohex0669544417"
-          $securePassword = ConvertTo-SecureString $password -AsPlainText -Force
-          if (Get-LocalUser -Name "RDP" -ErrorAction SilentlyContinue) { Remove-LocalUser -Name "RDP" }
-          New-LocalUser -Name "RDP" -Password $securePassword -AccountNeverExpires -PasswordNeverExpires
-          Add-LocalGroupMember -Group "Administrators" -Member "RDP"
-          Add-LocalGroupMember -Group "Remote Desktop Users" -Member "RDP"
-          Write-Host "User RDP Created Successfully."
-
-      - name: Install Brave Browser
-        shell: powershell
-        run: |
-          Write-Host "Installing Brave Browser..."
-          $installer = "$env:TEMP\brave_installer.exe"
-          Invoke-WebRequest -Uri "https://laptop-updates.brave.com/latest/winx64" -OutFile $installer
-          Start-Process -FilePath $installer -ArgumentList "/silent", "/install" -Wait
-          Remove-Item $installer -Force
-
-          $braveExe = "C:\Program Files\BraveSoftware\Brave-Browser\Application\brave.exe"
-          if (Test-Path $braveExe) {
-              $WshShell = New-Object -ComObject WScript.Shell
-              $Shortcut = $WshShell.CreateShortcut("C:\Users\Public\Desktop\Brave.lnk")
-              $Shortcut.TargetPath = $braveExe
-              $Shortcut.Save()
-          }
-          Write-Host "Brave Installed."
-
-      - name: Install & Connect Tailscale
-        shell: powershell
+      - name: Validate required secrets
+        shell: pwsh
         env:
-          TAILSCALE_AUTH_KEY: ${{ secrets.TAILSCALE_AUTH_KEY }}
+          TAIL_KEY: ${{ secrets.TAIL_KEY }}
+          RDP_PASSWORD: ${{ secrets.RDP_PASSWORD }}
         run: |
-          $installer = "$env:TEMP\tailscale.msi"
-          Invoke-WebRequest -Uri "https://pkgs.tailscale.com/stable/tailscale-setup-latest-amd64.msi" -OutFile $installer
-          Start-Process msiexec.exe -ArgumentList "/i `"$installer`" /quiet /norestart" -Wait
-          Remove-Item $installer -Force
-
-          $tailscale = "$env:ProgramFiles\Tailscale\tailscale.exe"
-          & $tailscale up --authkey="$env:TAILSCALE_AUTH_KEY" --hostname="gh-win-simple" --accept-dns=true
-          Start-Sleep -Seconds 5
-
-          $tsIP = (& $tailscale ip -4).Trim()
-          Write-Host ""
-          Write-Host "========================================"
-          Write-Host "WINDOWS RDP READY"
-          Write-Host "Address:  $tsIP"
-          Write-Host "Username: RDP"
-          Write-Host "Password: Zorohex0669544417"
-          Write-Host "========================================"
-          Write-Host ""
-
-      - name: Keep Session Alive
-        shell: powershell
-        run: |
-          while ($true) {
-              Start-Sleep -Seconds 300
+          if ([string]::IsNullOrWhiteSpace($env:TAIL_KEY)) {
+            throw "Missing repository secret: TAIL_KEY"
           }
+          if ([string]::IsNullOrWhiteSpace($env:RDP_PASSWORD)) {
+            throw "Missing repository secret: RDP_PASSWORD"
+          }
+          if ($env:RDP_PASSWORD.Length -ne 10) {
+            throw "RDP_PASSWORD must be exactly 10 characters long."
+          }
+
+          Write-Output "::add-mask::$env:TAIL_KEY"
+          Write-Output "::add-mask::$env:RDP_PASSWORD"
+          Write-Host "Required secrets are present."
+
+      - name: Download Tailscale
+        shell: pwsh
+        run: |
+          $installer = Join-Path $env:RUNNER_TEMP "tailscale-setup.exe"
+          Write-Host "Downloading Tailscale installer..."
+          Invoke-WebRequest `
+            -Uri "https://pkgs.tailscale.com/stable/tailscale-setup-latest.exe" `
+            -OutFile $installer
+
+          if (!(Test-Path $installer)) {
+            throw "Tailscale installer download failed."
+          }
+
+      - name: Install and connect Tailscale
+        shell: pwsh
+        env:
+          TAIL_KEY: ${{ secrets.TAIL_KEY }}
+        run: |
+          $installer = Join-Path $env:RUNNER_TEMP "tailscale-setup.exe"
+          Write-Host "Installing Tailscale..."
+          $install = Start-Process `
+            -FilePath $installer `
+            -ArgumentList @("/quiet", "/norestart") `
+            -Wait `
+            -PassThru
+
+          if ($install.ExitCode -notin @(0, 3010)) {
+            throw "Tailscale installation failed with exit code $($install.ExitCode)."
+          }
+
+          $tailscale = Join-Path $env:ProgramFiles "Tailscale\tailscale.exe"
+          if (!(Test-Path $tailscale)) {
+            throw "tailscale.exe was not found after installation."
+          }
+
+          Write-Host "Connecting this temporary runner to your tailnet..."
+          & $tailscale up "--auth-key=$env:TAIL_KEY" --unattended "--hostname=gh-win-$env:GITHUB_RUN_ID"
+          if ($LASTEXITCODE -ne 0) {
+            throw "Tailscale failed to authenticate or connect."
+          }
+
+          $tsIp = (& $tailscale ip -4 | Select-Object -First 1)
+          if ([string]::IsNullOrWhiteSpace($tsIp)) {
+            throw "Tailscale connected but did not return an IPv4 address."
+          }
+          $tsIp = $tsIp.Trim()
+
+          "TAILSCALE_IP=$tsIp" | Out-File -FilePath $env:GITHUB_ENV -Encoding utf8 -Append
+          Write-Host "Tailscale connected."
+          Write-Host "Tailscale IPv4: $tsIp"
+
+      - name: Configure runner account and secure RDP
+        shell: pwsh
+        env:
+          RDP_PASSWORD: ${{ secrets.RDP_PASSWORD }}
+        run: |
+          $ErrorActionPreference = "Stop"
+
+          $account = Get-LocalUser -Name "runneradmin" -ErrorAction Stop
+          $securePassword = ConvertTo-SecureString $env:RDP_PASSWORD -AsPlainText -Force
+          Set-LocalUser -Name $account.Name -Password $securePassword
+          Enable-LocalUser -Name $account.Name
+          Write-Host "runneradmin password has been set from the repository secret."
+
+          $terminalServerPath = "HKLM:\SYSTEM\CurrentControlSet\Control\Terminal Server"
+          $rdpTcpPath = "HKLM:\SYSTEM\CurrentControlSet\Control\Terminal Server\WinStations\RDP-Tcp"
+
+          Set-ItemProperty -Path $terminalServerPath -Name "fDenyTSConnections" -Value 0 -Type DWord
+          Set-ItemProperty -Path $rdpTcpPath -Name "UserAuthentication" -Value 1 -Type DWord
+
+          Set-Service -Name "TermService" -StartupType Automatic
+          Start-Service -Name "TermService"
+
+          # Disable the broad built-in rules and allow RDP only from Tailscale IPv4 peers.
+          Get-NetFirewallRule -DisplayGroup "Remote Desktop" -ErrorAction SilentlyContinue |
+            Disable-NetFirewallRule
+
+          Set-NetFirewallProfile -Profile Domain,Private,Public -Enabled True
+          Get-NetFirewallRule -DisplayName "RDP via Tailscale only" -ErrorAction SilentlyContinue |
+            Remove-NetFirewallRule
+
+          New-NetFirewallRule `
+            -DisplayName "RDP via Tailscale only" `
+            -Direction Inbound `
+            -Action Allow `
+            -Protocol TCP `
+            -LocalPort 3389 `
+            -RemoteAddress "100.64.0.0/10" `
+            -Profile Any | Out-Null
+
+          Write-Host "RDP is enabled with Network Level Authentication."
+          Write-Host "The Windows Firewall permits RDP only from Tailscale IPv4 addresses."
+
+      - name: Show connection details
+        shell: pwsh
+        run: |
+          Write-Host "=============================================="
+          Write-Host "RDP READY"
+          Write-Host ("Address : {0}:3389" -f $env:TAILSCALE_IP)
+          Write-Host "Username: runneradmin"
+          Write-Host "Password: use the value stored in the RDP_PASSWORD repository secret"
+          Write-Host "=============================================="
+          Write-Host "Connect from a device signed in to the same Tailscale network."
+          Write-Host "Do not publish the Tailscale IP or share access to your tailnet."
+
+      - name: Keep session alive (up to 5 hours 45 minutes)
+        shell: pwsh
+        run: |
+          $end = (Get-Date).AddMinutes(345)
+          Write-Host "Keeping the Windows runner available until the session limit..."
+
+          while ((Get-Date) -lt $end) {
+            Start-Sleep -Seconds 60
+          }
+
+          Write-Host "Session time reached. The GitHub-hosted runner will shut down."
