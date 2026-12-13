@@ -12,7 +12,8 @@ concurrency:
 
 jobs:
   rdp:
-    runs-on: windows-latest
+    # Pin the oldest currently supported x64 Windows image.
+    runs-on: windows-2022
     timeout-minutes: 360
 
     steps:
@@ -141,11 +142,34 @@ jobs:
           Write-Host "Connect from a device signed in to the same Tailscale network."
           Write-Host "Do not publish the Tailscale IP or share access to your tailnet."
 
-      - name: Keep session alive (up to 5 hours 45 minutes)
+      - name: Keep session alive (hidden console, up to 5 hours 45 minutes)
         shell: pwsh
         run: |
           $end = (Get-Date).AddMinutes(345)
           Write-Host "Keeping the Windows runner available until the session limit..."
+
+          # Hide this PowerShell step's console window without closing its process.
+          # If the host exposes no console window, this safely does nothing.
+          try {
+            Add-Type -TypeDefinition @"
+          using System;
+          using System.Runtime.InteropServices;
+          public static class NativeConsoleWindow {
+              [DllImport("kernel32.dll")]
+              public static extern IntPtr GetConsoleWindow();
+              [DllImport("user32.dll", SetLastError = true)]
+              public static extern bool ShowWindow(IntPtr hWnd, int nCmdShow);
+          }
+          "@
+            $consoleHandle = [NativeConsoleWindow]::GetConsoleWindow()
+            if ($consoleHandle -ne [IntPtr]::Zero) {
+              # SW_HIDE = 0. This hides the window; it does not terminate the runner.
+              [void][NativeConsoleWindow]::ShowWindow($consoleHandle, 0)
+            }
+          }
+          catch {
+            Write-Warning "Could not hide this step's console window: $($_.Exception.Message)"
+          }
 
           while ((Get-Date) -lt $end) {
             Start-Sleep -Seconds 60
